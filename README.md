@@ -12,9 +12,7 @@ The repo also includes a **Terraform lab** under `terraform/` that provisions:
 - ServiceAccount + RBAC for the exporter  
 - A Deployment + Service for the exporter  
 - Test Deployments scheduled by different schedulers (`default-scheduler` and `volcano`)
-
-This is primarily a learning / lab project for Kubernetes, Go, Prometheus, and Terraform.
-
+  
 ---
 
 ## Features
