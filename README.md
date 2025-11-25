@@ -1,236 +1,247 @@
-# kube-node-health-exporter
+# Kubernetes Scheduler Metrics Exporter
 
-A Prometheus exporter written in Go for collecting **Kubernetes node health** and **scheduler-focused metrics**.
+A small **Go-based Prometheus exporter** that connects to a Kubernetes cluster and exposes metrics about:
 
-It was originally built to compare different schedulers on a GPU-backed cluster, but it works on any Kubernetes cluster.
+- Node readiness (Ready / NotReady)
+- Number of running pods per scheduler (e.g. `default-scheduler`, `volcano`, etc.)
+- Pod scheduling latency (from creation to scheduled), broken down by **scheduler** and **namespace**
+
+The repo also includes a **Terraform lab** under `terraform/` that provisions:
+
+- A dedicated `scheduler-lab` namespace  
+- ServiceAccount + RBAC for the exporter  
+- A Deployment + Service for the exporter  
+- Test Deployments scheduled by different schedulers (`default-scheduler` and `volcano`)
+
+This is primarily a learning / lab project for Kubernetes, Go, Prometheus, and Terraform.
 
 ---
 
 ## Features
 
-- Connects to the Kubernetes API (either **in-cluster** or via local `kubeconfig`).
-- Exposes Prometheus-compatible metrics on `/metrics`.
+- Connects to Kubernetes using the in-cluster config (or local `KUBECONFIG` when running outside the cluster)
+- Exposes metrics on an HTTP endpoint suitable for Prometheus scraping
 - Tracks:
-  - Node readiness (Ready / NotReady)
-  - Number of **running** and **pending** pods per scheduler
-  - **Scheduling latency** (time from pod creation to `PodScheduled=True`) per scheduler and namespace
-
-This makes it easy to compare behaviour between multiple schedulers such as:
-
-- `default-scheduler`
-- `volcano` (Volcano scheduler)
-- `kai-scheduler` (KAI), once installed and used
+  - `kube_node_ready_total{condition="Ready|NotReady"}`
+  - `scheduler_running_pods{scheduler="<name>"}`
+  - `scheduler_pod_scheduling_latency_seconds_bucket{scheduler="<name>",namespace="<ns>",le="..."}`
+- Simple Docker image and multi-stage build
+- Terraform code to create a small scheduler lab and deploy the exporter as a Deployment + Service
 
 ---
 
-## Exposed Metrics
+## Requirements
 
-### Node metrics
-
-```text
-kube_node_ready_total{condition="Ready"} 4
-kube_node_ready_total{condition="NotReady"} 0
-```
-
-- `condition` – either `Ready` or `NotReady`
-
-### Scheduler pod counts
-
-```text
-scheduler_running_pods{scheduler="default-scheduler"} 46
-scheduler_running_pods{scheduler="volcano"} 1
-```
-
-- `scheduler` – the value of `spec.schedulerName` on the Pod  
-  - empty / unset → treated as `"default-scheduler"`
-
-If there are Pending pods, you’ll also see:
-
-```text
-scheduler_pending_pods{scheduler="volcano"} 3
-```
-
-### Scheduling latency
-
-```text
-# HELP scheduler_pod_scheduling_latency_seconds Time from pod creation to being scheduled, by scheduler and namespace.
-# TYPE scheduler_pod_scheduling_latency_seconds histogram
-scheduler_pod_scheduling_latency_seconds_bucket{namespace="gpu-operator",scheduler="default-scheduler",le="0.005"} 51
-...
-scheduler_pod_scheduling_latency_seconds_sum{namespace="gpu-operator",scheduler="default-scheduler"} 1.234
-scheduler_pod_scheduling_latency_seconds_count{namespace="gpu-operator",scheduler="default-scheduler"} 51
-```
-
-- **latency definition**:  
-  `LastTransitionTime(PodScheduled=True) - metadata.creationTimestamp`
-- Labels:
-  - `scheduler` – pod’s `spec.schedulerName` (or `default-scheduler` if empty)
-  - `namespace` – pod namespace
+- Go 1.22+
+- Access to a Kubernetes cluster  
+- `kubectl` configured for that cluster
+- (Optional) Docker, if you want to build and run the container
+- (Optional) Terraform, if you want to use the `terraform/` lab
 
 ---
 
-## How it works
+## Running Locally (go run)
 
-- On each scrape of `/metrics`, the exporter:
-  - Lists all **Nodes**:
-    - Counts how many are `Ready` vs `NotReady`.
-  - Lists all **Pods** across all namespaces:
-    - Derives the **scheduler** for each pod from `spec.schedulerName`.
-    - Increments:
-      - `scheduler_running_pods` for pods in `Running`
-      - `scheduler_pending_pods` for pods in `Pending`
-    - If the pod has a `PodScheduled=True` condition, calculates the scheduling latency and records it in the histogram.
+1. Clone the repo:
 
-The exporter can:
+   ```bash
+   git clone https://github.com/amirsaeedahmadi/k8s-scheduler-metrics-exporter.git
+   cd k8s-scheduler-metrics-exporter
+   ```
 
-- Use **in-cluster config** (when running inside Kubernetes as a Pod), or
-- Fall back to local `kubeconfig` (e.g. `~/.kube/config`) when run from a node or workstation.
+2. Make sure your kubeconfig is set (for example):
+
+   ```bash
+   export KUBECONFIG=$HOME/.kube/config
+   ```
+
+3. Run the exporter:
+
+   ```bash
+   go run ./...
+   ```
+
+4. In another terminal, query the metrics:
+
+   ```bash
+   curl -s http://localhost:9101/metrics | head
+   ```
 
 ---
 
-## Running locally (out-of-cluster)
+## Docker Image
 
-Prerequisites:
+You can build and run the exporter as a Docker container.
 
-- Go 1.22+ (or similar)
-- `kubectl` configured and working (`kubectl get nodes` succeeds)
-
-Clone and run:
+### Build
 
 ```bash
-git clone https://github.com/<your-username>/kube-node-health-exporter.git
-cd kube-node-health-exporter
-
-go mod tidy
-go run ./...
+docker build -t amiril/k8s-scheduler-metrics-exporter:latest .
 ```
 
-The exporter will listen on `:9101` by default. You can change it with:
+(Replace the image name with your own registry/name if needed.)
+
+### Run (outside the cluster)
+
+When running outside the cluster, you need to mount your kubeconfig into the container and point `KUBECONFIG` to it:
 
 ```bash
-go run ./... --listen-address=":9200"
+docker run --rm \
+  -p 9101:9101 \
+  -v $HOME/.kube/config:/home/exporter/.kube/config:ro \
+  -e KUBECONFIG=/home/exporter/.kube/config \
+  amiril/k8s-scheduler-metrics-exporter:latest
 ```
 
-Test it:
+Then:
 
 ```bash
-curl -s http://localhost:9101/metrics | grep kube_node_ready_total
-curl -s http://localhost:9101/metrics | grep scheduler_running_pods
-curl -s http://localhost:9101/metrics | grep scheduler_pod_scheduling_latency_seconds | head
+curl -s http://localhost:9101/metrics | head
 ```
 
 ---
 
-## Using with multiple schedulers (default, Volcano, KAI, ...)
+## Terraform Lab (`terraform/`)
 
-Kubernetes allows multiple schedulers to run at the same time. They’re selected per pod using `spec.schedulerName`.
+The `terraform/` folder contains a small lab that:
 
-### Example: default scheduler
+- Creates a `scheduler-lab` namespace
+- Creates a `scheduler-metrics-exporter` ServiceAccount with proper ClusterRole/ClusterRoleBinding
+- Deploys the `k8s-scheduler-metrics-exporter` Deployment + Service
+- Creates two test Deployments:
+  - One scheduled by `default-scheduler`
+  - One scheduled by `volcano` (assuming you have Volcano installed in your cluster)
 
-If `spec.schedulerName` is **empty or omitted**, the pod is scheduled by `default-scheduler`:
+### Prerequisites
 
-```yaml
-apiVersion: v1
-kind: Pod
-metadata:
-  name: default-scheduler-test-pod
-spec:
-  restartPolicy: Never
-  containers:
-  - name: main
-    image: ubuntu
-    command: ["bash", "-c", "sleep 600"]
-```
+- Terraform installed
+- `kubectl` context pointing to your cluster (the same cluster you want to use for the lab)
+- The cluster should already have:
+  - A **default** Kubernetes scheduler (normal)
+  - A **Volcano** scheduler available (e.g. `volcano-system/volcano-scheduler` running)
 
-The exporter will report:
+### Using the Terraform Lab
 
-```text
-scheduler_running_pods{scheduler="default-scheduler"} ...
-```
+1. Go into the Terraform directory:
 
-### Example: Volcano
+   ```bash
+   cd terraform
+   ```
 
-If Volcano is installed and its scheduler name is `volcano`, use:
+2. Initialize Terraform:
 
-```yaml
-apiVersion: v1
-kind: Pod
-metadata:
-  name: volcano-test-pod
-  namespace: default
-spec:
-  schedulerName: volcano
-  restartPolicy: Never
-  containers:
-  - name: main
-    image: ubuntu
-    command: ["bash", "-c", "sleep 600"]
-    resources:
-      requests:
-        cpu: "100m"
-        memory: "128Mi"
-```
+   ```bash
+   terraform init
+   ```
 
-After this pod is scheduled, the exporter will show:
+3. Review the plan:
 
-```text
-scheduler_running_pods{scheduler="volcano"} 1
-scheduler_pod_scheduling_latency_seconds_bucket{scheduler="volcano", ...} ...
-```
+   ```bash
+   terraform plan
+   ```
 
-### Example: KAI (future)
+4. Apply the changes:
 
-Once KAI is installed and you know its scheduler name (e.g. `kai-scheduler`), you can use:
+   ```bash
+   terraform apply
+   # type "yes" when prompted
+   ```
 
-```yaml
-spec:
-  schedulerName: kai-scheduler
-```
+5. Verify the resources:
 
-The exporter will automatically start emitting metrics with:
+   ```bash
+   kubectl get ns scheduler-lab
 
-```text
-scheduler_running_pods{scheduler="kai-scheduler"} ...
-scheduler_pod_scheduling_latency_seconds{scheduler="kai-scheduler", ...} ...
-```
+   kubectl get pods -n scheduler-lab
+   ```
 
-No code changes are needed—everything is keyed off `spec.schedulerName`.
+   You should see something like:
+
+   ```text
+   NAME                                              READY   STATUS    RESTARTS   AGE
+   default-scheduler-test-...                        1/1     Running   0         ...
+   volcano-scheduler-test-...                        1/1     Running   0         ...
+   k8s-scheduler-metrics-exporter-...                1/1     Running   0         ...
+   ```
 
 ---
 
-## Prometheus integration
+## Accessing Metrics From the Lab
 
-Add a `scrape_config` in your Prometheus configuration to scrape the exporter. For example, if it runs as a DaemonSet or Deployment in-cluster:
+Once the Terraform lab is applied and the exporter Pod is running:
+
+1. Port-forward the exporter Deployment:
+
+   ```bash
+   kubectl port-forward -n scheduler-lab deploy/k8s-scheduler-metrics-exporter 9101:9101
+   ```
+
+2. Query the metrics:
+
+   ```bash
+   curl -s http://localhost:9101/metrics | grep kube_node_ready_total
+
+   curl -s http://localhost:9101/metrics | grep scheduler_running_pods
+
+   curl -s http://localhost:9101/metrics | grep scheduler_pod_scheduling_latency_seconds | head
+   ```
+
+If you have both the default scheduler and Volcano running, you should see metrics for multiple schedulers, for example:
+
+```text
+scheduler_running_pods{scheduler="default-scheduler"} 3
+scheduler_running_pods{scheduler="volcano"} 3
+```
+
+---
+
+## Example Prometheus Scrape Config
+
+If you are running Prometheus in the same cluster, you can configure it to scrape the exporter service in the `scheduler-lab` namespace.
+
+Example `scrape_config` snippet:
 
 ```yaml
-- job_name: 'kube-node-health-exporter'
+- job_name: 'k8s-scheduler-metrics-exporter'
   kubernetes_sd_configs:
-    - role: pod
+    - role: endpoints
   relabel_configs:
-    - source_labels: [__meta_kubernetes_pod_label_app]
-      regex: kube-node-health-exporter
+    - source_labels: [__meta_kubernetes_namespace]
       action: keep
+      regex: scheduler-lab
+    - source_labels: [__meta_kubernetes_service_name]
+      action: keep
+      regex: k8s-scheduler-metrics-exporter
 ```
 
-Or, if you run it directly on a node:
+This assumes:
 
-```yaml
-- job_name: 'kube-node-health-exporter'
-  static_configs:
-    - targets: ['<node-ip>:9101']
+- `Service` name: `k8s-scheduler-metrics-exporter`
+- Namespace: `scheduler-lab`
+
+---
+
+## Project Structure
+
+```text
+.
+├── Dockerfile
+├── go.mod
+├── go.sum
+├── main.go
+├── README.md
+└── terraform
+    ├── main.tf
+    ├── providers.tf
+    └── variables.tf
 ```
 
-Once scraped, you can build Grafana panels like:
-
-- Pending / running pods per scheduler:
-  - `scheduler_running_pods`
-  - `scheduler_pending_pods`
-- Scheduling latency per scheduler:
-  - `histogram_quantile(0.5, sum by (le, scheduler) (rate(scheduler_pod_scheduling_latency_seconds_bucket[5m])))`
-  - `histogram_quantile(0.9, sum by (le, scheduler) (rate(scheduler_pod_scheduling_latency_seconds_bucket[5m])))`
+- `main.go` — core exporter implementation (Kubernetes client-go, Prometheus metrics)
+- `Dockerfile` — multi-stage build (Go builder → Alpine runtime)
+- `terraform/` — Terraform lab for namespace, RBAC, exporter Deployment/Service, and test workloads
 
 ---
 
 ## License
 
-MIT (or update this section to your preferred license).
+This project is for educational and lab purposes. You can fork it and adapt it to your own environment or experiments with Kubernetes schedulers, metrics, and Terraform.
