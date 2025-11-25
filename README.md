@@ -2,7 +2,7 @@
 
 A Prometheus exporter written in Go for collecting **Kubernetes node health** and **scheduler-focused metrics**.
 
-It was originally built to compare different schedulers (default kube-scheduler, **Volcano**, and later **KAI**) on a GPU-backed cluster, but it works on any Kubernetes cluster.
+It was originally built to compare different schedulers on a GPU-backed cluster, but it works on any Kubernetes cluster.
 
 ---
 
